@@ -11,7 +11,7 @@ struct Fonts {
 };
 extern Fonts g_fonts;
 
-// Monochrome palette: near-black surfaces, white text, greys for hierarchy. No hue anywhere.
+// Near-black surfaces, white text, greys for hierarchy.
 namespace col {
 constexpr ImU32 Bg = IM_COL32(9, 9, 9, 255);
 constexpr ImU32 Surface = IM_COL32(15, 15, 15, 255);
@@ -25,8 +25,9 @@ constexpr ImU32 Label = IM_COL32(128, 128, 128, 255);
 constexpr ImU32 Muted = IM_COL32(82, 82, 82, 255);
 constexpr ImU32 White = IM_COL32(250, 250, 250, 255);
 constexpr ImU32 Black = IM_COL32(10, 10, 10, 255);
-// The only hue in the app: differences found by "Check".
+// Comparison results.
 constexpr ImU32 Green = IM_COL32(74, 222, 128, 255);
+constexpr ImU32 Red = IM_COL32(248, 113, 113, 255);
 constexpr ImU32 GreenSoft = IM_COL32(74, 222, 128, 18);
 constexpr ImU32 GreenLine = IM_COL32(74, 222, 128, 70);
 } // namespace col

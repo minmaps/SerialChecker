@@ -23,6 +23,7 @@ Report Collect()
     r.capturedAt = buf;
 
     CollectSmbios(r.sections);
+    CollectCpu(r.sections);
     CollectAcpi(r.sections);
     CollectTpm(r.sections);
     CollectDisks(r.sections);

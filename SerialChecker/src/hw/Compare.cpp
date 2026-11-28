@@ -2,6 +2,7 @@
 #include "hw/Collector.h"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -12,17 +13,33 @@ namespace {
 // A read that failed only because of missing rights is not a hardware change.
 bool IsAccessNote(const std::string& v) { return v == "Requires administrator"; }
 
+const Field* FindField(const Card& card, const std::string& label)
+{
+    const auto it = std::find_if(card.fields.begin(), card.fields.end(), [&](const Field& f) { return f.label == label; });
+    return it == card.fields.end() ? nullptr : &*it;
+}
+
+bool SameValue(const Field& a, const Field& b)
+{
+    if (a.label == "Interface GUID") return _stricmp(a.value.c_str(), b.value.c_str()) == 0;
+    return a.value == b.value;
+}
+
+bool SameInterface(const Card& a, const Card& b)
+{
+    const Field* fa = FindField(a, "Interface GUID");
+    const Field* fb = FindField(b, "Interface GUID");
+    return fa && fb && !fa->placeholder && !fb->placeholder && SameValue(*fa, *fb);
+}
+
 // Number of fields holding the same real value in both cards; placeholders say nothing about identity.
 int Similarity(const Card& a, const Card& b)
 {
     int n = 0;
     for (const auto& fa : a.fields) {
         if (fa.placeholder) continue;
-        for (const auto& fb : b.fields)
-            if (fb.label == fa.label) {
-                if (fb.value == fa.value) ++n;
-                break;
-            }
+        const Field* fb = FindField(b, fa.label);
+        if (fb && !fb->placeholder && SameValue(fa, *fb)) ++n;
     }
     return n;
 }
@@ -38,6 +55,7 @@ std::vector<const Card*> MatchCards(const Section& current, const Section* basel
 
     struct Pair {
         int score;
+        bool sameInterface;
         bool sameTitle;
         size_t cur, old;
     };
@@ -45,8 +63,10 @@ std::vector<const Card*> MatchCards(const Section& current, const Section* basel
     for (size_t c = 0; c < current.cards.size(); ++c)
         for (size_t o = 0; o < olds.size(); ++o)
             if (int score = Similarity(current.cards[c], olds[o]); score > 0)
-                pairs.push_back({ score, current.cards[c].title == olds[o].title, c, o });
+                pairs.push_back({ score, current.name == "Network" && SameInterface(current.cards[c], olds[o]),
+                                  current.cards[c].title == olds[o].title, c, o });
     std::stable_sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) {
+        if (a.sameInterface != b.sameInterface) return a.sameInterface;
         return a.score != b.score ? a.score > b.score : a.sameTitle > b.sameTitle;
     });
 
@@ -84,14 +104,13 @@ int ApplyDiff(Report& current, const Report& baseline)
             for (auto& f : c.fields) {
                 f.diff = Diff::None;
                 f.previous.clear();
-                const Field* prev = nullptr;
-                if (old)
-                    for (const auto& of : old->fields)
-                        if (of.label == f.label) { prev = &of; break; }
+                const Field* prev = old ? FindField(*old, f.label) : nullptr;
+                f.comparable = prev && !prev->placeholder && !f.placeholder &&
+                               !IsAccessNote(prev->value) && !IsAccessNote(f.value);
 
                 if (!prev) {
                     f.diff = Diff::Added;
-                } else if (prev->value != f.value && !IsAccessNote(prev->value) && !IsAccessNote(f.value)) {
+                } else if (!SameValue(*prev, f) && !IsAccessNote(prev->value) && !IsAccessNote(f.value)) {
                     f.diff = Diff::Changed;
                     f.previous = prev->value;
                 }
@@ -113,6 +132,7 @@ void ClearDiff(Report& report)
             for (auto& f : c.fields) {
                 f.diff = Diff::None;
                 f.previous.clear();
+                f.comparable = false;
             }
         }
     }

@@ -1,6 +1,7 @@
 // SMBIOS tables read through GetSystemFirmwareTable('RSMB'): system, baseboard, chassis, BIOS, CPU, memory.
 #include "hw/Util.h"
 
+#include <intrin.h>
 #include <windows.h>
 #include <algorithm>
 #include <map>
@@ -103,6 +104,51 @@ std::string MemorySize(const Structure& s)
 }
 
 } // namespace
+
+void CollectCpu(std::vector<Section>& out)
+{
+    Card card{ "CPUID", "CPU instruction" };
+    int regs[4];
+    __cpuid(regs, 0);
+    const unsigned maxBasic = (unsigned)regs[0];
+    Field serial = Unsupported("CPUID Serial Number");
+    if (maxBasic >= 1) {
+        __cpuid(regs, 1);
+        const unsigned signature = (unsigned)regs[0];
+        const unsigned features = (unsigned)regs[3];
+        card.fields.push_back(MakeField("CPUID Signature", Format("%08X", signature)));
+        card.fields.push_back(MakeField("Feature Flags (01h)", Format("ECX %08X  EDX %08X", (unsigned)regs[2], features)));
+        if (maxBasic >= 3 && (features & (1u << 18))) {
+            __cpuid(regs, 3);
+            serial = MakeField("CPUID Serial Number", Format("%08X-%08X-%08X", signature,
+                                                               (unsigned)regs[3], (unsigned)regs[2]));
+        }
+    }
+    card.fields.push_back(std::move(serial));
+
+    if (maxBasic >= 7) {
+        __cpuidex(regs, 7, 0);
+        card.fields.push_back(MakeField("Feature Flags (07h:0)", Format("EBX %08X  ECX %08X  EDX %08X",
+                                                                         (unsigned)regs[1], (unsigned)regs[2],
+                                                                         (unsigned)regs[3])));
+        const unsigned maxSubleaf = std::min((unsigned)regs[0], 255u);
+        for (unsigned subleaf = 1; subleaf <= maxSubleaf; ++subleaf) {
+            __cpuidex(regs, 7, (int)subleaf);
+            card.fields.push_back(MakeField(Format("Feature Flags (07h:%X)", subleaf),
+                Format("EAX %08X  EBX %08X  ECX %08X  EDX %08X", (unsigned)regs[0], (unsigned)regs[1],
+                        (unsigned)regs[2], (unsigned)regs[3])));
+        }
+    }
+    __cpuid(regs, (int)0x80000000u);
+    if ((unsigned)regs[0] >= 0x80000001u) {
+        __cpuid(regs, (int)0x80000001u);
+        card.fields.push_back(MakeField("Feature Flags (80000001h)", Format("ECX %08X  EDX %08X",
+                                                                            (unsigned)regs[2], (unsigned)regs[3])));
+    }
+    auto section = std::find_if(out.begin(), out.end(), [](const Section& s) { return s.name == "Processor"; });
+    if (section == out.end()) out.push_back({ "Processor", { std::move(card) } });
+    else section->cards.push_back(std::move(card));
+}
 
 void CollectSmbios(std::vector<Section>& out)
 {

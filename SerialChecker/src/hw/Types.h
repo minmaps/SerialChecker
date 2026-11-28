@@ -14,6 +14,7 @@ struct Field {
     bool placeholder = false;
     Diff diff = Diff::None;
     std::string previous;  // baseline value when diff == Changed
+    bool comparable = false;  // both snapshots contain a usable value
 };
 
 // A titled block of fields; badge names where the data comes from (SMBIOS, IOCTL, EDID...).

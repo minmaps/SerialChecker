@@ -2,9 +2,13 @@
 #include "hw/Util.h"
 
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <bluetoothapis.h>
+#include <objbase.h>
+#include <algorithm>
+#include <memory>
 
 namespace hw {
 namespace {
@@ -23,6 +27,11 @@ bool QueryOid(const std::string& adapterGuid, DWORD oid, BYTE (&mac)[6])
     BOOL ok = DeviceIoControl(h, kIoctlNdisQueryGlobalStats, &oid, sizeof(oid), mac, sizeof(mac), &ret, nullptr);
     CloseHandle(h);
     return ok && ret == 6;
+}
+
+Field MacField(const char* label, const BYTE* address, size_t length)
+{
+    return length ? MakeField(label, HexBytes(address, length)) : Unsupported(label, "Not available");
 }
 
 // Finds the adapter's instance key under the network class and reads NetworkAddress.
@@ -115,36 +124,38 @@ Card Dhcpv6Duid()
 void CollectNetwork(std::vector<Section>& out)
 {
     Section section{ "Network" };
-    ULONG size = 16 * 1024;
-    std::vector<BYTE> buf(size);
-    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    ULONG r = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, (IP_ADAPTER_ADDRESSES*)buf.data(), &size);
-    if (r == ERROR_BUFFER_OVERFLOW) {
-        buf.resize(size);
-        r = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, (IP_ADAPTER_ADDRESSES*)buf.data(), &size);
-    }
+    MIB_IF_TABLE2* raw = nullptr;
+    if (GetIfTable2(&raw) == NO_ERROR) {
+        const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(raw, FreeMibTable);
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& a = table->Table[i];
+            wchar_t guidText[39]{};
+            StringFromGUID2(a.InterfaceGuid, guidText, _countof(guidText));
+            const std::string guid = Narrow(guidText);
+            const char* kind = a.Type == IF_TYPE_IEEE80211 ? "Wi-Fi" : a.Type == IF_TYPE_ETHERNET_CSMACD ? "Ethernet"
+                                                                                                       : "IP Helper";
+            const std::string alias = Narrow(a.Alias);
+            std::string description = Narrow(a.Description);
+            Card c{ description.empty() ? alias : std::move(description), kind };
+            c.fields.push_back(MakeField("Name", alias));
+            const size_t length = std::min<size_t>(a.PhysicalAddressLength, sizeof(a.PhysicalAddress));
+            c.fields.push_back(MacField("MAC [Current]", a.PhysicalAddress, length));
 
-    if (r == NO_ERROR) {
-        for (auto* a = (IP_ADAPTER_ADDRESSES*)buf.data(); a; a = a->Next) {
-            if (a->PhysicalAddressLength != 6) continue;
-            if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211) continue;
-
-            std::string guid = a->AdapterName;
-            const char* kind = a->IfType == IF_TYPE_IEEE80211 ? "Wi-Fi" : "Ethernet";
-            Card c{ Narrow(a->Description), kind };
-            c.fields.push_back(MakeField("Name", Narrow(a->FriendlyName)));
-            c.fields.push_back(MakeField("MAC [Current]", HexBytes(a->PhysicalAddress, 6)));
-
+            Field permanent = MacField("MAC [Permanent]", a.PermanentPhysicalAddress, length);
+            const bool hasEthernetOid = length == 6 && (a.Type == IF_TYPE_ETHERNET_CSMACD || a.Type == IF_TYPE_IEEE80211);
             BYTE mac[6];
-            c.fields.push_back(QueryOid(guid, kOid8023PermanentAddress, mac) ? MakeField("MAC [Permanent]", HexBytes(mac, 6))
-                                                                              : Unsupported("MAC [Permanent]"));
-            c.fields.push_back(QueryOid(guid, kOid8023CurrentAddress, mac) ? MakeField("MAC [NDIS Current]", HexBytes(mac, 6))
-                                                                            : Unsupported("MAC [NDIS Current]"));
-            c.fields.push_back(RegistryOverride(guid));
-            std::string g = guid;
-            if (g.size() > 2 && g.front() == '{') g = g.substr(1, g.size() - 2);
-            c.fields.push_back(MakeField("Interface GUID", g));
-            c.fields.push_back(MakeField("Status", a->OperStatus == IfOperStatusUp ? "Connected" : "Disconnected"));
+            if (hasEthernetOid && QueryOid(guid, kOid8023PermanentAddress, mac)) {
+                Field ndis = MacField("MAC [Permanent]", mac, sizeof(mac));
+                if (!ndis.placeholder) permanent = std::move(ndis);
+            }
+            c.fields.push_back(std::move(permanent));
+            if (hasEthernetOid) {
+                c.fields.push_back(QueryOid(guid, kOid8023CurrentAddress, mac) ? MacField("MAC [NDIS Current]", mac, sizeof(mac))
+                                                                             : Unsupported("MAC [NDIS Current]"));
+                c.fields.push_back(RegistryOverride(guid));
+            }
+            c.fields.push_back(MakeField("Interface GUID", guid.size() == 38 ? guid.substr(1, 36) : ""));
+            c.fields.push_back(MakeField("Status", a.OperStatus == IfOperStatusUp ? "Connected" : "Disconnected"));
             section.cards.push_back(std::move(c));
         }
     }

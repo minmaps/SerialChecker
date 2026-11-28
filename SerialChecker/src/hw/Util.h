@@ -44,6 +44,7 @@ std::vector<std::string> RegReadMultiString(const wchar_t* subKey, const wchar_t
 
 // Probing functions, one per hardware family. Each appends its sections.
 void CollectSmbios(std::vector<Section>& out);
+void CollectCpu(std::vector<Section>& out);
 void CollectAcpi(std::vector<Section>& out);  // adds its card to the System section
 void CollectTpm(std::vector<Section>& out);
 void CollectDisks(std::vector<Section>& out);

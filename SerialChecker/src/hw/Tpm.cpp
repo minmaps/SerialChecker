@@ -191,6 +191,31 @@ std::vector<BYTE> PcpProperty(NCRYPT_PROV_HANDLE prov, const wchar_t* name)
     return buf;
 }
 
+DWORD FirstDword(const std::vector<BYTE>& data)
+{
+    DWORD value = 0;
+    if (data.size() >= sizeof(value)) memcpy(&value, data.data(), sizeof(value));
+    return value;
+}
+
+Field EkPublicField(const char* label, const std::vector<BYTE>& key)
+{
+    return key.empty() ? Unsupported(label, "Not available") : MakeField(label, HexBytes(key.data(), key.size(), 0));
+}
+
+std::string FirmwareVersion(const std::map<uint32_t, uint32_t>& props, NCRYPT_PROV_HANDLE prov)
+{
+    if (props.contains(kPtFirmware1) && props.contains(kPtFirmware2)) {
+        const uint32_t fw1 = props.at(kPtFirmware1), fw2 = props.at(kPtFirmware2);
+        return Format("%u.%u.%u.%u", fw1 >> 16, fw1 & 0xFFFF, fw2 >> 16, fw2 & 0xFFFF);
+    }
+    const auto data = PcpProperty(prov, NCRYPT_PCP_TPM_FW_VERSION_PROPERTY);
+    NCRYPT_PCP_TPM_FW_VERSION_INFO version{};
+    if (data.size() != sizeof(version)) return {};
+    memcpy(&version, data.data(), sizeof(version));
+    return Format("%u.%u.%u.%u", version.major1, version.major2, version.minor1, version.minor2);
+}
+
 // PCP_EKCERT hands back an HCERTSTORE (certificates from TPM NV and those Windows downloaded); a raw encoded
 // certificate is accepted too.
 void AddEkCertificate(NCRYPT_PROV_HANDLE prov, Card& card)
@@ -244,20 +269,24 @@ void CollectTpm(std::vector<Section>& out)
 
     Card dev{ "Trusted Platform Module", "TBS" };
     std::map<uint32_t, uint32_t> props = ctx ? FixedProperties(ctx) : std::map<uint32_t, uint32_t>{};
+    const uint32_t manufacturer = props.contains(kPtManufacturer) ? props.at(kPtManufacturer)
+        : FirstDword(PcpProperty(prov, NCRYPT_PCP_TPM_MANUFACTURER_ID_PROPERTY));
+    std::string id = Trim(Chars(manufacturer));
+    const char* name = VendorName(id);
+    dev.fields.push_back(manufacturer ? MakeField("Manufacturer ID", Format("0x%08X", manufacturer))
+                                      : Unsupported("Manufacturer ID", "Not available"));
+    dev.fields.push_back(MakeField("Manufacturer", name && id != name ? id + "  (" + name + ")" : id));
+    std::string firmware = FirmwareVersion(props, prov);
+    dev.fields.push_back(firmware.empty() ? Unsupported("Firmware", "Not available") : MakeField("Firmware", firmware));
     if (props.empty()) {
         dev.fields.push_back(MakeField("Spec Version", info.tpmVersion == TPM_VERSION_12   ? "1.2"
                                                        : info.tpmVersion == TPM_VERSION_20 ? "2.0"
                                                                                            : ""));
         dev.fields.push_back(Unsupported("TPM2_GetCapability", "Not available"));
     } else {
-        std::string id = Trim(Chars(props[kPtManufacturer]));
-        const char* name = VendorName(id);
-        dev.fields.push_back(MakeField("Manufacturer", name && id != name ? id + "  (" + name + ")" : id));
         std::string vendor;
         for (uint32_t i = 0; i < 4; ++i) vendor += Chars(props[kPtVendorString1 + i]);
         dev.fields.push_back(MakeField("Vendor String", vendor));
-        uint32_t fw1 = props[kPtFirmware1], fw2 = props[kPtFirmware2];
-        dev.fields.push_back(MakeField("Firmware", Format("%u.%u.%u.%u", fw1 >> 16, fw1 & 0xFFFF, fw2 >> 16, fw2 & 0xFFFF)));
         uint32_t rev = props[kPtRevision];
         dev.fields.push_back(MakeField("Spec Version", Format("%s, revision %u.%02u", Chars(props[kPtFamily]).c_str(),
                                                               rev / 100, rev % 100)));
@@ -265,15 +294,23 @@ void CollectTpm(std::vector<Section>& out)
     section.cards.push_back(std::move(dev));
 
     std::vector<BYTE> tpmEk = ctx ? ReadPublicRsa(ctx, kEkHandle) : std::vector<BYTE>{};
-    std::vector<BYTE> pcpEk = PcpProperty(prov, NCRYPT_PCP_EKPUB_PROPERTY);
+    const auto pcpEk = PcpProperty(prov, NCRYPT_PCP_EKPUB_PROPERTY);
+    const auto cachedEk = RegReadBinary(kEndorsementKey, L"EkPub");
     const std::vector<BYTE>& any = tpmEk.empty() ? pcpEk : tpmEk;
-    std::string badge = any.size() >= sizeof(BCRYPT_RSAKEY_BLOB)
+    std::string badge = any.size() >= sizeof(BCRYPT_RSAKEY_BLOB) && FirstDword(any) == BCRYPT_RSAPUBLIC_MAGIC
                             ? Format("RSA %lu", ((const BCRYPT_RSAKEY_BLOB*)any.data())->BitLength)
                             : "EK";
     Card ek{ "Endorsement Key", badge };
+    auto rsaEk = PcpProperty(prov, NCRYPT_PCP_RSA_EKPUB_PROPERTY);
+    if (rsaEk.empty() && FirstDword(pcpEk) == BCRYPT_RSAPUBLIC_MAGIC) rsaEk = pcpEk;
+    if (rsaEk.empty() && FirstDword(cachedEk) == BCRYPT_RSAPUBLIC_MAGIC) rsaEk = cachedEk;
+    auto eccEk = PcpProperty(prov, NCRYPT_PCP_ECC_EKPUB_PROPERTY);
+    if (eccEk.empty() && FirstDword(pcpEk) != BCRYPT_RSAPUBLIC_MAGIC) eccEk = pcpEk;
+    ek.fields.push_back(EkPublicField("EK Public Key (RSA)", tpmEk.empty() ? rsaEk : tpmEk));
+    ek.fields.push_back(EkPublicField("EK Public Key (ECC)", eccEk));
     ek.fields.push_back(KeyHashField("TPM2_ReadPublic", tpmEk));
     ek.fields.push_back(KeyHashField("PCP_EKPUB", pcpEk));
-    ek.fields.push_back(KeyHashField("EkPub [Registry]", RegReadBinary(kEndorsementKey, L"EkPub")));
+    ek.fields.push_back(KeyHashField("EkPub [Registry]", cachedEk));
     AddEkCertificate(prov, ek);
     section.cards.push_back(std::move(ek));
 

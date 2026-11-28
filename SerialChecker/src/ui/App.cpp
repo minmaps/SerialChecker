@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cfloat>
 #include <cmath>
+#include <string_view>
 
 namespace ui {
 namespace {
@@ -82,6 +83,44 @@ std::string FileName(const std::wstring& path)
 
 std::string Plural(int n, const char* word) { return std::to_string(n) + " " + word + (n == 1 ? "" : "s"); }
 
+// The modal draws its values from the same report used by Check and the exporters.
+const char* VgLabel(const hw::Section& section, const hw::Card& card, const hw::Field& field)
+{
+    const std::string_view label = field.label;
+    if (section.name == "Disks") {
+        if (label == "STORAGE_QUERY_PROPERTY") return "Serial (Storage)";
+        if (label == "SMART_RCV_DRIVE_DATA") return "Serial (SMART)";
+        if (label == "SCSI_PASS_THROUGH") return "Serial (SCSI)";
+        if (label == "ATA_PASS_THROUGH") return "Serial (ATA)";
+        if (label == "NVME_IDENTIFY") return "Serial (NVMe)";
+        if (label == "GPT Disk GUID" || label == "MBR Signature" || label == "Disk ID" || label.starts_with("Partition "))
+            return field.label.c_str();
+        return nullptr;
+    }
+    if (section.name == "Volumes") return field.label.c_str();
+    if (section.name == "Processor" && (label == "CPUID Signature" || label == "Processor ID" ||
+        label == "Serial Number" || label == "CPUID Serial Number" || label.starts_with("Feature Flags ")))
+        return field.label.c_str();
+    if (section.name == "Network" && (label.starts_with("MAC ") || label == "Interface GUID"))
+        return field.label.c_str();
+    if (section.name == "System") {
+        if (card.title == "System Information" && label == "System UUID") return "System UUID (BIOS UUID)";
+        if (card.title == "System Information" && label == "Version") return "Product Version";
+        if (card.title == "System Information" && (label == "Manufacturer" || label == "Product Name" || label == "System Serial"))
+            return field.label.c_str();
+        if (card.title == "BIOS" && (label == "Vendor" || label == "Version")) return field.label.c_str();
+    }
+    if (section.name == "Baseboard" && card.title == "Baseboard" &&
+        (label == "Manufacturer" || label == "Product Name" || label == "Version" || label == "Serial Number"))
+        return field.label.c_str();
+    if (section.name == "TPM" && (label == "Manufacturer ID" || label == "Manufacturer" || label == "Firmware" ||
+        label.starts_with("EK Public Key "))) return field.label.c_str();
+    if (section.name == "Windows" && (label == "Machine GUID" || label == "Product ID" ||
+        label == "DigitalProductId" || label == "BuildGUID")) return field.label.c_str();
+    if (section.name == "Windows" && label == "InstallDate") return "InstallDate (Unix time)";
+    return nullptr;
+}
+
 } // namespace
 
 App::App(void* hwnd) : hwnd_(hwnd)
@@ -96,26 +135,33 @@ void App::RequestCheck(std::wstring baselinePath)
     checkRequest_ = true;
 }
 
-// Loads the baseline export, then re-reads the hardware in the background; Frame() applies the diff.
+// Loads the baseline export, then reads and compares the hardware in the background.
 void App::StartCheck()
 {
+    checkError_.clear();
     std::wstring path = checkPath_;
     checkPath_.clear();
     if (path.empty()) path = checkPick_ ? io::PickOpenPath(hwnd_) : io::FindLatestExport();
     if (path.empty()) {
-        if (!checkPick_) ShowToast("No serials_*.json on the Desktop: export a JSON first");
+        if (!checkPick_) {
+            checkError_ = "No serials_*.json on the Desktop. Choose a JSON export or create one first.";
+            ShowToast(checkError_);
+        }
         return;
     }
 
     hw::Report base;
     std::string error;
     if (!io::ReadReport(path, base, error)) {
-        ShowToast(error + ": " + FileName(path));
+        checkError_ = error + " (" + FileName(path) + ")";
+        ShowToast(checkError_);
         return;
     }
-    baseline_ = std::move(base);
-    baselineName_ = FileName(path);
-    checking_ = std::async(std::launch::async, hw::Collect);
+    checking_ = std::async(std::launch::async, [baseline = std::move(base), path = std::move(path)] {
+        hw::Report fresh = hw::Collect();
+        int changes = hw::ApplyDiff(fresh, baseline);
+        return CheckResult{ std::move(fresh), path, baseline.capturedAt, changes };
+    });
 }
 
 void App::ShowToast(std::string text)
@@ -132,9 +178,12 @@ void App::Frame(float dpi)
         sectionY_.assign(report_->sections.size(), 0.0f);
     }
     if (checking_.valid() && checking_.wait_for(0s) == std::future_status::ready) {
-        hw::Report fresh = checking_.get();
-        changeCount_ = hw::ApplyDiff(fresh, *baseline_);
-        report_ = std::move(fresh);
+        CheckResult result = checking_.get();
+        changeCount_ = result.changes;
+        report_ = std::move(result.report);
+        baselinePath_ = std::move(result.baselinePath);
+        baselineName_ = FileName(baselinePath_);
+        baselineTime_ = std::move(result.baselineTime);
         sectionY_.resize(report_->sections.size(), 0.0f);
         compareActive_ = true;
         ShowToast(changeCount_ ? Plural(changeCount_, "change") + " detected" : std::string("No change since the export"));
@@ -168,6 +217,7 @@ void App::Frame(float dpi)
         DrawSidebar(vp->Pos + ImVec2(0, headerH), ImVec2(sidebarW, vp->Size.y - headerH));
         DrawContent(vp->Pos + ImVec2(sidebarW, headerH), ImVec2(vp->Size.x - sidebarW, vp->Size.y - headerH));
     }
+    if (report_) DrawVgCheck();
     ImGui::End();
 
     DrawToast(ImGui::GetForegroundDrawList(), vp->Pos + vp->Size);
@@ -235,10 +285,12 @@ void App::DrawHeader(ImDrawList* dl, const ImVec2& o, float width)
                               : std::string("Reading hardware\xE2\x80\xA6");
     dl->AddLine(ImVec2(x, cy - S(8)), ImVec2(x, cy + S(8)), col::BorderStrong);
     x += S(14);
-    ImVec2 ss = Measure(g_fonts.regular, S(13), sub.c_str());
-    dl->AddText(g_fonts.regular, S(13), ImVec2(x, cy - ss.y * 0.5f), col::Label, sub.c_str());
-
-    if (!report_) return;
+    const ImVec2 ss = Measure(g_fonts.regular, S(13), sub.c_str());
+    const ImVec2 subPos(x, cy - ss.y * 0.5f);
+    if (!report_) {
+        dl->AddText(g_fonts.regular, S(13), subPos, col::Label, sub.c_str());
+        return;
+    }
 
     // Right side, laid out from the right edge.
     float rx = o.x + width - S(24);
@@ -262,16 +314,31 @@ void App::DrawHeader(ImDrawList* dl, const ImVec2& o, float width)
         checkRequest_ = true;
         checkPick_ = ImGui::GetIO().KeyShift;
     }
+    rx -= S(8);
+    place("VG check");
+    if (Button("##vgCheck", "VG check", false)) {
+        if (!busy) {
+            checkRequest_ = true;
+            checkPick_ = ImGui::GetIO().KeyShift;
+            if (compareActive_ && !checkPick_) checkPath_ = baselinePath_;
+        }
+        ImGui::OpenPopup("VG check");
+    }
 
     // Privilege status: filled dot = elevated, hollow dot = limited.
-    const bool admin = report_->elevated;
-    const char* text = admin ? "Administrator" : "Limited access";
-    const ImVec2 ts = Measure(g_fonts.regular, S(12.5f), text);
-    rx -= S(20) + ts.x;
-    dl->AddText(g_fonts.regular, S(12.5f), ImVec2(rx, cy - ts.y * 0.5f), admin ? col::TextDim : col::Label, text);
-    const ImVec2 dot(rx - S(10), cy);
-    if (admin) dl->AddCircleFilled(dot, S(3.5f), col::White);
-    else dl->AddCircle(dot, S(3.5f), col::Label, 0, S(1.2f));
+    if (width >= S(960)) {
+        const bool admin = report_->elevated;
+        const char* text = admin ? "Administrator" : "Limited access";
+        const ImVec2 ts = Measure(g_fonts.regular, S(12.5f), text);
+        rx -= S(20) + ts.x;
+        dl->AddText(g_fonts.regular, S(12.5f), ImVec2(rx, cy - ts.y * 0.5f), admin ? col::TextDim : col::Label, text);
+        const ImVec2 dot(rx - S(10), cy);
+        if (admin) dl->AddCircleFilled(dot, S(3.5f), col::White);
+        else dl->AddCircle(dot, S(3.5f), col::Label, 0, S(1.2f));
+        rx = dot.x;
+    }
+    const ImVec4 clip(x, o.y, rx - S(14), o.y + h);
+    dl->AddText(g_fonts.regular, S(13), subPos, col::Label, sub.c_str(), nullptr, 0.0f, &clip);
 }
 
 // Strip under the header while a comparison is shown: result, baseline file, and a Clear action.
@@ -294,7 +361,7 @@ void App::DrawCompareBar(ImDrawList* dl, const ImVec2& o, float width)
     x += rs.x + S(10);
 
     std::string detail = "since " + baselineName_;
-    if (baseline_ && !baseline_->capturedAt.empty()) detail += "  \xC2\xB7  exported " + baseline_->capturedAt;
+    if (!baselineTime_.empty()) detail += "  \xC2\xB7  exported " + baselineTime_;
     ImVec2 ds = Measure(g_fonts.regular, S(13), detail.c_str());
     dl->AddText(g_fonts.regular, S(13), ImVec2(x, cy - ds.y * 0.5f), col::Label, detail.c_str());
 
@@ -315,6 +382,123 @@ void App::DrawCompareBar(ImDrawList* dl, const ImVec2& o, float width)
         compareActive_ = false;
         changeCount_ = 0;
     }
+}
+
+void App::DrawVgCheck()
+{
+    if (!ImGui::IsPopupOpen("VG check")) return;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(S(860), vp->Size.x - S(40)), std::min(S(700), vp->Size.y - S(40))));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(16), S(14)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(8));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, S(1));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(8), S(8)));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(S(9), S(6)));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, col::Surface);
+    ImGui::PushStyleColor(ImGuiCol_Border, col::BorderStrong);
+    ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, col::SurfaceHover);
+    ImGui::PushStyleColor(ImGuiCol_Button, col::Bg);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col::Border);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, col::BorderStrong);
+
+    bool open = true;
+    const auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
+    if (ImGui::BeginPopupModal("VG check", &open, flags)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+
+        const bool pending = checking_.valid() || checkRequest_;
+        const bool compared = compareActive_ && !pending && checkError_.empty();
+        ImGui::BeginDisabled(pending);
+        if (ImGui::Button("Choose JSON...")) {
+            checkRequest_ = true;
+            checkPick_ = true;
+        }
+        ImGui::EndDisabled();
+
+        if (pending) ImGui::TextUnformatted("Reading hardware...");
+        else if (!checkError_.empty()) ImGui::TextWrapped("%s", checkError_.c_str());
+        else if (compared) ImGui::TextWrapped("Baseline: %s", baselineName_.c_str());
+        else ImGui::TextUnformatted("Choose a JSON export to compare.");
+
+        const auto tableFlags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                ImGuiTableFlags_SizingStretchProp;
+        if (ImGui::BeginTable("##vgResults", 3, tableFlags)) {
+            ImGui::TableSetupColumn("Device / Identifier", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+            ImGui::TableSetupColumn("Current value", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableSetupColumn("Result", ImGuiTableColumnFlags_WidthFixed, S(115));
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+
+            static constexpr struct {
+                const char* title;
+                const char* section;
+                const char* extra = nullptr;
+            } groups[] = {
+                { "CPU", "Processor" }, { "Disk", "Disks", "Volumes" }, { "Network", "Network" },
+                { "SMBIOS", "System", "Baseboard" }, { "TPM", "TPM" }, { "Windows", "Windows" },
+            };
+            for (const auto& group : groups) {
+                ImGui::TableNextRow();
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, col::SurfaceHover);
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushFont(g_fonts.semibold, 15.0f);
+                ImGui::TextUnformatted(group.title);
+                ImGui::PopFont();
+
+                bool found = false;
+                for (const auto& section : report_->sections) {
+                    if (section.name != group.section && (!group.extra || section.name != group.extra)) continue;
+                    for (const auto& card : section.cards) for (const auto& field : card.fields) {
+                        const char* label = VgLabel(section, card, field);
+                        if (!label) continue;
+                        found = true;
+                        const bool usable = compared && field.comparable;
+                        const bool changed = usable && field.diff == hw::Diff::Changed;
+                        const ImU32 color = usable ? (changed ? col::Green : col::Red) : col::TextDim;
+                        const char* status = usable ? (changed ? "Changed" : "Unchanged") : field.placeholder ? "Unavailable"
+                            : compared ? "No baseline value" : "No comparison";
+
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::PushStyleColor(ImGuiCol_Text, col::TextDim);
+                        ImGui::TextWrapped("%s", card.title.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::TextWrapped("%s", label);
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::PushFont(ValueFont(field), 13.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Text, color);
+                        ImGui::TextWrapped("%s", field.value.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::PopFont();
+                        if (!field.placeholder && ImGui::IsItemClicked()) {
+                            ImGui::SetClipboardText(field.value.c_str());
+                            ShowToast("Copied " + field.label);
+                        }
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::PushStyleColor(ImGuiCol_Text, color);
+                        ImGui::TextWrapped("%s", status);
+                        ImGui::PopStyleColor();
+                        if (changed && ImGui::BeginItemTooltip()) {
+                            ImGui::PushTextWrapPos(S(420));
+                            ImGui::Text("Previous value: %s", field.previous.c_str());
+                            ImGui::PopTextWrapPos();
+                            ImGui::EndTooltip();
+                        }
+                    }
+                }
+                if (!found) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextDisabled("Unavailable");
+                }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(6);
+    ImGui::PopStyleVar(5);
 }
 
 void App::DrawSidebar(const ImVec2& o, const ImVec2& size)

@@ -122,6 +122,9 @@ void CollectWindows(std::vector<Section>& out)
         char buf[32];
         strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &local);
         os.fields.push_back(MakeField("Install Date", buf));
+        os.fields.push_back(MakeField("InstallDate", Format("%lu", (unsigned long)installDate)));
+    } else {
+        os.fields.push_back(Unsupported("InstallDate", "Not available"));
     }
     wchar_t computer[256];
     DWORD len = _countof(computer);
@@ -132,6 +135,11 @@ void CollectWindows(std::vector<Section>& out)
     Card ids{ "Identifiers", "Registry" };
     ids.fields.push_back(MakeField("Machine GUID", RegReadString(L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid")));
     ids.fields.push_back(MakeField("Product ID", RegReadString(cv, L"ProductId")));
+    const auto digitalProductId = RegReadBinary(cv, L"DigitalProductId");
+    ids.fields.push_back(MakeField("DigitalProductId", HexBytes(digitalProductId.data(), digitalProductId.size(), 0)));
+    std::string buildGuid = BareGuid(RegReadString(cv, L"BuildGUID"));
+    // Compare the stored registry value even when Windows uses the all-F BuildGUID.
+    ids.fields.push_back(buildGuid.empty() ? Unsupported("BuildGUID", "Not available") : Field{ "BuildGUID", std::move(buildGuid) });
     HW_PROFILE_INFOW hwp{};
     if (GetCurrentHwProfileW(&hwp)) ids.fields.push_back(MakeField("HW Profile GUID", Narrow(hwp.szHwProfileGuid)));
     ids.fields.push_back(MakeField("SQM Machine ID", RegReadString(L"SOFTWARE\\Microsoft\\SQMClient", L"MachineId")));

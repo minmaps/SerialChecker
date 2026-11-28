@@ -282,9 +282,8 @@ std::string Capacity(Drive& drive)
 
 // NTFS and ReFS keep a 64-bit serial; GetVolumeInformation only returns its low 32 bits. FileIdInfo on the root
 // directory reports the full value without the admin rights FSCTL_GET_NTFS_VOLUME_DATA needs on a volume handle.
-Field VolumeSerial64(const std::string& name, const wchar_t* root)
+Field VolumeSerial64(const std::string& label, const wchar_t* root)
 {
-    const std::string label = name + "  Serial (64-bit)";
     UniqueHandle h(CreateFileW(root, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
     FILE_ID_INFO info{};
@@ -293,33 +292,64 @@ Field VolumeSerial64(const std::string& name, const wchar_t* root)
     return MakeField(label, Format("%016llX", info.VolumeSerialNumber));
 }
 
+std::string VolumeGuid(const wchar_t* path)
+{
+    const wchar_t* guid = wcschr(path, L'{');
+    return guid && wcslen(guid) == 39 && guid[37] == L'}' ? Narrow(std::wstring(guid + 1, 36)) : "";
+}
+
+void ReadVolume(Card& card, const wchar_t* root, const std::string& name, const std::string& guid)
+{
+    const std::string prefix = name.empty() ? "" : name + "  ";
+    wchar_t label[MAX_PATH + 1]{}, fs[MAX_PATH + 1]{};
+    DWORD serial = 0;
+    if (GetVolumeInformationW(root, label, _countof(label), &serial, nullptr, nullptr, fs, _countof(fs))) {
+        const std::string filesystem = Narrow(fs);
+        std::string description = label[0] ? Narrow(label) + ", " + filesystem : filesystem;
+        std::string serialLabel = name.empty() ? "Volume Serial (32-bit)" : prefix + "(" + description + ")";
+        card.fields.push_back(MakeField(std::move(serialLabel), Format("%04X-%04X", serial >> 16, serial & 0xFFFF)));
+        if (_wcsicmp(fs, L"NTFS") == 0 || _wcsicmp(fs, L"ReFS") == 0)
+            card.fields.push_back(VolumeSerial64(prefix + "Serial (64-bit)", root));
+    } else {
+        card.fields.push_back(Unsupported(prefix + "Volume Serial", "Not available"));
+    }
+    card.fields.push_back(MakeField(prefix + "Volume GUID", guid));
+}
+
 void CollectVolumes(std::vector<Section>& out)
 {
+    Section section{ "Volumes" };
     Card card{ "Volume Serials", "FS" };
-    wchar_t drives[512];
-    DWORD n = GetLogicalDriveStringsW(_countof(drives) - 1, drives);
-    for (const wchar_t* d = drives; n && *d; d += wcslen(d) + 1) {
+    std::vector<std::string> mounted;
+    wchar_t drives[512]{};
+    DWORD n = GetLogicalDriveStringsW(_countof(drives), drives);
+    for (const wchar_t* d = drives; n && n < _countof(drives) && *d; d += wcslen(d) + 1) {
         UINT type = GetDriveTypeW(d);
         if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
-        wchar_t label[MAX_PATH + 1]{}, fs[MAX_PATH + 1]{};
-        DWORD serial = 0;
-        if (!GetVolumeInformationW(d, label, MAX_PATH, &serial, nullptr, nullptr, fs, MAX_PATH)) continue;
-        std::string name = Narrow(std::wstring(d, 2));  // "C:"
-        std::string extra = Narrow(label);
-        extra = extra.empty() ? Narrow(fs) : extra + ", " + Narrow(fs);
-        card.fields.push_back(MakeField(name + "  (" + extra + ")", Format("%04X-%04X", serial >> 16, serial & 0xFFFF)));
-        if (_wcsicmp(fs, L"NTFS") == 0 || _wcsicmp(fs, L"ReFS") == 0) card.fields.push_back(VolumeSerial64(name, d));
-
-        wchar_t guid[64];
-        if (GetVolumeNameForVolumeMountPointW(d, guid, _countof(guid))) {
-            std::string g = Narrow(guid);
-            auto a = g.find('{'), b = g.find('}');
-            if (a != std::string::npos && b != std::string::npos)
-                card.fields.push_back(MakeField(name + "  Volume GUID", g.substr(a + 1, b - a - 1)));
-        }
+        wchar_t root[64];
+        const std::string guid = GetVolumeNameForVolumeMountPointW(d, root, _countof(root)) ? VolumeGuid(root) : "";
+        ReadVolume(card, d, Narrow(std::wstring(d, 2)), guid);
+        if (!guid.empty()) mounted.push_back(guid);
     }
-    if (card.fields.empty()) card.fields.push_back(Unsupported("Volumes", "No volume found"));
-    out.push_back({ "Volumes", { std::move(card) } });
+    if (!card.fields.empty()) section.cards.push_back(std::move(card));
+
+    wchar_t root[64];
+    HANDLE find = FindFirstVolumeW(root, _countof(root));
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            const auto guid = VolumeGuid(root);
+            const UINT type = GetDriveTypeW(root);
+            if (guid.empty() || type == DRIVE_CDROM || type == DRIVE_REMOTE) continue;
+            if (std::any_of(mounted.begin(), mounted.end(), [&](const std::string& g) { return _stricmp(g.c_str(), guid.c_str()) == 0; }))
+                continue;
+            Card volume{ "Volume " + guid, "FS" };
+            ReadVolume(volume, root, "", guid);
+            section.cards.push_back(std::move(volume));
+        } while (FindNextVolumeW(find, root, _countof(root)));
+        FindVolumeClose(find);
+    }
+    if (section.cards.empty()) section.cards.push_back({ "Volume Serials", "FS", { Unsupported("Volumes", "No volume found") } });
+    out.push_back(std::move(section));
 }
 
 } // namespace

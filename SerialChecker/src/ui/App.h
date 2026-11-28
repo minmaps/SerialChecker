@@ -26,8 +26,16 @@ public:
     void RequestCheck(std::wstring baselinePath = {});
 
 private:
+    struct CheckResult {
+        hw::Report report;
+        std::wstring baselinePath;
+        std::string baselineTime;
+        int changes;
+    };
+
     void DrawHeader(ImDrawList* dl, const ImVec2& origin, float width);
     void DrawCompareBar(ImDrawList* dl, const ImVec2& origin, float width);
+    void DrawVgCheck();
     void DrawSidebar(const ImVec2& origin, const ImVec2& size);
     void DrawContent(const ImVec2& origin, const ImVec2& size);
     void DrawLoading(ImDrawList* dl, const ImVec2& center);
@@ -59,9 +67,11 @@ private:
     bool checkRequest_ = false;
     bool checkPick_ = false;         // Shift+Check: choose the export file instead of the newest one
     std::wstring checkPath_;         // explicit baseline (from --compare)
-    std::future<hw::Report> checking_;
-    std::optional<hw::Report> baseline_;
+    std::future<CheckResult> checking_;
+    std::wstring baselinePath_;
     std::string baselineName_;
+    std::string baselineTime_;
+    std::string checkError_;
     bool compareActive_ = false;
     int changeCount_ = 0;
 
